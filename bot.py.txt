@@ -1,0 +1,304 @@
+import asyncio
+import sqlite3
+from datetime import datetime, timedelta
+
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LabeledPrice
+)
+
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    PreCheckoutQueryHandler,
+    filters
+)
+
+TOKEN = "8874564251:AAHtrWloQLpaOnkjjn3QJXflekzDds8EQuk"
+CHANNEL_ID = -1004294813617
+
+# ======================
+# STATE (DONATIONS)
+# ======================
+user_donations = {}
+
+# ======================
+# BACK NAVIGATION
+# ======================
+BACK_TO_MAIN = "back_main"
+BACK_TO_METHOD = "back_method"
+BACK_TO_DON = "back_don"
+
+# ======================
+# DB INIT
+# ======================
+conn = sqlite3.connect("users.db")
+cur = conn.cursor()
+
+cur.execute("""
+CREATE TABLE IF NOT EXISTS subscriptions (
+    user_id INTEGER PRIMARY KEY,
+    expires TEXT,
+    warned INTEGER DEFAULT 0
+)
+""")
+
+conn.commit()
+conn.close()
+
+
+# ======================
+# VIP SAVE
+# ======================
+def save_user(user_id, days):
+    conn = sqlite3.connect("users.db")
+    cur = conn.cursor()
+
+    cur.execute("SELECT expires FROM subscriptions WHERE user_id=?", (user_id,))
+    row = cur.fetchone()
+
+    now = datetime.now()
+
+    if row:
+        try:
+            current_exp = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+            if current_exp > now:
+                new_exp = current_exp + timedelta(days=days)
+            else:
+                new_exp = now + timedelta(days=days)
+        except:
+            new_exp = now + timedelta(days=days)
+    else:
+        new_exp = now + timedelta(days=days)
+
+    cur.execute("""
+        INSERT OR REPLACE INTO subscriptions (user_id, expires, warned)
+        VALUES (?, ?, 0)
+    """, (user_id, new_exp.strftime("%Y-%m-%d %H:%M:%S")))
+
+    conn.commit()
+    conn.close()
+
+
+# ======================
+# START
+# ======================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [InlineKeyboardButton("💎 VIP Narystė", callback_data="menu")],
+        [InlineKeyboardButton("💖 Parama", callback_data="donation")]
+    ]
+
+    await update.message.reply_text(
+        "👋 Pasirink:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+# ======================
+# VIP MENU
+# ======================
+async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+
+    keyboard = [
+        [InlineKeyboardButton("⭐ Telegram Stars", callback_data="stars")],
+        [InlineKeyboardButton("💳 PayPal", callback_data="paypal")],
+        [InlineKeyboardButton("⬅️ Atgal", callback_data=BACK_TO_MAIN)]
+    ]
+
+    await q.message.edit_text(
+        "💳 Pasirink mokėjimo būdą:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+# ======================
+# PAYMENT METHOD
+# ======================
+async def choose_method(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+
+    if q.data == "stars":
+        keyboard = [
+            [InlineKeyboardButton("7 dienos – 1000 ⭐", callback_data="plan_7_1000")],
+            [InlineKeyboardButton("14 dienų – 1300 ⭐", callback_data="plan_14_1300")],
+            [InlineKeyboardButton("30 dienų – 1500 ⭐", callback_data="plan_30_1500")],
+            [InlineKeyboardButton("⬅️ Atgal", callback_data=BACK_TO_METHOD)]
+        ]
+
+        await q.message.edit_text(
+            "📌 Pasirink planą:",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+    else:
+        keyboard = [[InlineKeyboardButton("⬅️ Atgal", callback_data=BACK_TO_MAIN)]]
+        await q.message.edit_text(
+            "⚠️ PayPal dar neaktyvuotas",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+
+# ======================
+# VIP INVOICE
+# ======================
+async def create_invoice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+
+    _, days, price = q.data.split("_")
+    context.user_data["days"] = int(days)
+
+    await context.bot.send_invoice(
+        chat_id=q.message.chat.id,
+        title="VIP Narystė",
+        description=f"VIP {days} dienų",
+        payload=f"vip_{days}",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice("VIP", int(price))]
+    )
+
+
+# ======================
+# DONATION MENU
+# ======================
+async def donation_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+
+    keyboard = [
+        [InlineKeyboardButton("⭐ Stars", callback_data="don_stars")],
+        [InlineKeyboardButton("💳 PayPal", callback_data="don_paypal")],
+        [InlineKeyboardButton("⬅️ Atgal", callback_data=BACK_TO_MAIN)]
+    ]
+
+    await q.message.edit_text(
+        "💖 Pasirink paramos būdą:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+# ======================
+# ASK AMOUNT
+# ======================
+async def ask_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+
+    method = q.data.split("_")[1]
+    user_donations[q.from_user.id] = method
+
+    keyboard = [[InlineKeyboardButton("⬅️ Atgal", callback_data=BACK_TO_DON)]]
+
+    await q.message.edit_text(
+        "💰 Įrašyk sumą:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+# ======================
+# HANDLE AMOUNT
+# ======================
+async def handle_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    if user_id not in user_donations:
+        return
+
+    method = user_donations[user_id]
+
+    try:
+        amount = float(update.message.text)
+    except:
+        await update.message.reply_text("❌ Bloga suma")
+        return
+
+    if method == "stars":
+        await context.bot.send_invoice(
+            chat_id=update.message.chat.id,
+            title="💖 Parama",
+            description="Ačiū ❤️",
+            payload=f"don_{amount}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice("Parama", int(amount))]
+        )
+    else:
+        await update.message.reply_text(
+            f"💳 PayPal:\nhttps://paypal.me/your_link/{amount}"
+        )
+
+    del user_donations[user_id]
+
+
+# ======================
+# PAYMENT FLOW
+# ======================
+async def precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.pre_checkout_query.answer(ok=True)
+
+
+async def success(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    days = context.user_data.get("days", 7)
+
+    save_user(user_id, days)
+
+    invite = await context.bot.create_chat_invite_link(
+        chat_id=CHANNEL_ID,
+        member_limit=1
+    )
+
+    await update.message.reply_text(
+        f"✅ VIP aktyvuota!\n🔗 {invite.invite_link}"
+    )
+
+
+# ======================
+# BACK ROUTER
+# ======================
+async def back_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+
+    if q.data == BACK_TO_MAIN:
+        await start(update, context)
+
+    elif q.data == BACK_TO_METHOD:
+        await menu(update, context)
+
+    elif q.data == BACK_TO_DON:
+        await donation_menu(update, context)
+
+
+# ======================
+# APP
+# ======================
+app = Application.builder().token(TOKEN).build()
+
+app.add_handler(CommandHandler("start", start))
+
+app.add_handler(CallbackQueryHandler(menu, pattern="menu"))
+app.add_handler(CallbackQueryHandler(choose_method, pattern="^(stars|paypal)$"))
+app.add_handler(CallbackQueryHandler(create_invoice, pattern="plan_"))
+
+app.add_handler(CallbackQueryHandler(donation_menu, pattern="donation"))
+app.add_handler(CallbackQueryHandler(ask_amount, pattern="don_"))
+
+app.add_handler(CallbackQueryHandler(back_router, pattern="back_"))
+
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_amount))
+
+app.add_handler(PreCheckoutQueryHandler(precheckout))
+app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, success))
+
+app.run_polling()
